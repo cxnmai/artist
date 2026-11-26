@@ -13,6 +13,10 @@ mod sessions;
 mod summary_response;
 mod tools;
 
+/// Host crates install Lua functions through `Runtime::with_host`; re-exported so they
+/// build against the same `mlua` as the runtime.
+pub use mlua;
+
 use artist_core::cancellation::CancellationToken;
 use artist_core::context::{ContextSelection, Conversation};
 use artist_core::engine::{AgentEvent, TurnOutcome, TurnRequest, run_turn};
@@ -33,15 +37,29 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(config: Option<&Path>) -> Result<Self, String> {
-        Self::create(config, false)
+        Self::create(config, false, |_| Ok(()))
     }
 
     /// Keep Lua diagnostics off the protocol's stdout, including during config loading.
     pub fn new_with_stderr(config: Option<&Path>) -> Result<Self, String> {
-        Self::create(config, true)
+        Self::create(config, true, |_| Ok(()))
     }
 
-    fn create(config: Option<&Path>, diagnostics_to_stderr: bool) -> Result<Self, String> {
+    /// Embed Artist in a host application. `host` runs after the bundled `default.lua`
+    /// and before `config`, so it can expose native host functions to Lua and replace
+    /// default policy (tools, prompt), while user configuration still loads last.
+    pub fn with_host(
+        config: Option<&Path>,
+        host: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> Result<Self, String> {
+        Self::create(config, false, host)
+    }
+
+    fn create(
+        config: Option<&Path>,
+        diagnostics_to_stderr: bool,
+        host: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> Result<Self, String> {
         let lua = Lua::new();
         if diagnostics_to_stderr {
             lua.load(include_str!("stderr.lua"))
@@ -61,6 +79,7 @@ impl Runtime {
             .set_name("artist/default.lua")
             .exec()
             .map_err(|e| e.to_string())?;
+        host(&lua).map_err(|e| e.to_string())?;
         if let Some(path) = config {
             let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
             lua.load(&source)
